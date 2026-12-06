@@ -71,15 +71,15 @@ inline bool IsInfantryType(const void* type)
 }
 }
 
+enum class ObjectKind { Vehicle, Building, Infantry, Aircraft };
 enum class Mark { None, Alert, Danger, PassengerDanger };
 constexpr unsigned MaxImpactMarkers = 32;
 
 unsigned CollectImpactMarkers(WorldPoint (&positions)[MaxImpactMarkers]);
 
-bool HasSpeechMark(const void* type, bool building);
+bool HasSpeechMark(const void* type, ObjectKind kind);
 bool HasMarkedPassenger(const void* vehicle, bool includeHeroes);
 Mark VehicleMark(const void* unit, const void* displayedType, const void* actualType);
 Mark BuildingMark(const void* building, const void* type);
-bool IsSpyInfantry(const void* type);
 Mark InfantryMark(const void* type);
 void LoadHeroRule(const void* type, void* ini);

@@ -9,6 +9,8 @@ constexpr unsigned BuildingTypeOffset = 0x520u;
 constexpr unsigned BuildingVtable = 0x7E3EBCu;
 constexpr unsigned AircraftVtable = 0x7E22A4u;
 constexpr unsigned InLimboOffset = 0x81u;
+constexpr unsigned CloakStateOffset = 0x220u;
+constexpr int CloakRippleVisual = 4;
 constexpr unsigned UnitArrayAddress = 0x8B4108u;
 constexpr unsigned BuildingArrayAddress = 0xA8EB40u;
 constexpr unsigned InfantryArrayAddress = 0xA83DE8u;
@@ -20,7 +22,6 @@ constexpr unsigned CellMappedFlag = 0x08u;
 constexpr unsigned MapSide = 512;
 constexpr int LeptonsPerCell = 256;
 
-enum class ObjectKind { Vehicle, Building, Infantry, Aircraft };
 enum class TileVisibility { Missing, Revealed, Shrouded };
 
 struct ObjectArray
@@ -145,10 +146,13 @@ bool IsTranslucentShroud()
 
 bool HasSpeechMarker(const void* object, ObjectKind kind)
 {
-    if (kind != ObjectKind::Vehicle && kind != ObjectKind::Building) return false;
-    const bool building = kind == ObjectKind::Building;
-    const void* type = Game::ObjectType(object, building ? BuildingTypeOffset : VehicleTypeOffset);
-    return type && HasSpeechMark(type, building);
+    switch (kind)
+    {
+    case ObjectKind::Vehicle: return HasSpeechMark(Game::ObjectType(object, VehicleTypeOffset), kind);
+    case ObjectKind::Building: return HasSpeechMark(Game::ObjectType(object, BuildingTypeOffset), kind);
+    case ObjectKind::Infantry: return HasSpeechMark(Game::ObjectType(object, Game::InfantryTypeOffset), kind);
+    default: return false;
+    }
 }
 
 Mark RedMarker(void* object, ObjectKind kind, bool speech)
@@ -157,9 +161,12 @@ Mark RedMarker(void* object, ObjectKind kind, bool speech)
     switch (kind)
     {
     case ObjectKind::Vehicle:
-        if (const void* displayed = DisplayedType(object, VehicleTypeOffset))
-            mark = VehicleMark(object, displayed, Game::ObjectType(object, VehicleTypeOffset));
+    {
+        const void* actual = Game::ObjectType(object, VehicleTypeOffset);
+        const void* displayed = speech ? actual : DisplayedType(object, VehicleTypeOffset);
+        if (displayed) mark = VehicleMark(object, displayed, actual);
         return speech && mark != Mark::PassengerDanger ? Mark::None : mark;
+    }
     case ObjectKind::Building:
         if (speech) return Mark::None;
         if (const void* displayed = DisplayedType(object, BuildingTypeOffset))
@@ -168,7 +175,7 @@ Mark RedMarker(void* object, ObjectKind kind, bool speech)
     case ObjectKind::Infantry:
     {
         const void* type = Game::ObjectType(object, Game::InfantryTypeOffset);
-        return IsSpyInfantry(type) ? Mark::Danger : InfantryMark(type);
+        return InfantryMark(type);
     }
     case ObjectKind::Aircraft:
         if (HasMarkedPassenger(object, false)) mark = Mark::PassengerDanger;
@@ -177,11 +184,15 @@ Mark RedMarker(void* object, ObjectKind kind, bool speech)
     return mark;
 }
 
-bool HasVisibleSprite(void* object)
+bool NeedsRedOverlay(void* object, ObjectKind kind, Mark mark)
 {
+    if (kind == ObjectKind::Infantry && mark == Mark::Alert) return true;
+    // Cloaked buildings and detected cloaked units can still report a normal sprite.
+    const auto* bytes = static_cast<const unsigned char*>(object);
+    if (*reinterpret_cast<const int*>(bytes + CloakStateOffset) != 0) return true;
     const auto* vtable = *static_cast<void* const* const*>(object);
     const auto visual = reinterpret_cast<VisualFn>(vtable[0x68u / 4u]);
-    return visual && visual(object, 0, nullptr) < 4;
+    return !visual || visual(object, 0, nullptr) >= CloakRippleVisual;
 }
 
 /* CreateFromFile adds the conversion to the engine's live ConvertClass list.
@@ -263,7 +274,6 @@ void DrawObjectMarkers(const ObjectArray& objects, ObjectKind kind, void* tactic
 {
     if (!objects.items || objects.count <= 0 || objects.count > objects.capacity) return;
     const RectangleStruct bounds{0, 0, view.Width, view.Height};
-    const bool infantry = kind == ObjectKind::Infantry;
     for (int i = 0; i < objects.count; ++i)
     {
         auto* object = static_cast<unsigned char*>(objects.items[i]);
@@ -271,16 +281,15 @@ void DrawObjectMarkers(const ObjectArray& objects, ObjectKind kind, void* tactic
         if (!object || object[InLimboOffset] || !Game::IsAlive(object)) continue;
         const bool speech = HasSpeechMarker(object, kind);
         const bool drawSpeech = speech && shape && palette;
-        if (!drawSpeech && !translucent && !infantry) continue;
+        const Mark red = RedMarker(object, kind, speech);
+        if (!drawSpeech && red == Mark::None) continue;
         const WorldPoint world = ObjectCoords(object);
         const auto visibility = VisibilityAt(world);
         if (visibility == TileVisibility::Missing || (visibility == TileVisibility::Shrouded && !translucent))
             continue;
-        const bool shrouded = visibility == TileVisibility::Shrouded;
-        const Mark red = (shrouded || infantry) ? RedMarker(object, kind, speech) : Mark::None;
-        // Cloaked infantry can skip DrawExtras entirely. Draw their alerts here on either kind of tile.
-        const bool drawRed = red != Mark::None && ((infantry && red == Mark::Alert) ||
-            (shrouded && (kind == ObjectKind::Vehicle || HasVisibleSprite(object))));
+        // Native object hooks draw the remaining red markers on revealed cells.
+        const bool drawRed = red != Mark::None && (visibility == TileVisibility::Shrouded ||
+            NeedsRedOverlay(object, kind, red));
         if (!drawSpeech && !drawRed) continue;
         Point2D pixel{};
         if (!ProjectMarker(tactical, world, pixel)) continue;
@@ -324,12 +333,9 @@ extern "C" __declspec(dllexport) DWORD __cdecl UnitMarks_DrawSpeechOverlay(const
     DrawObjectMarkers(*static_cast<const ObjectArray*>(ENGINE_ADDRESS(BuildingArrayAddress)),
                       ObjectKind::Building, tactical, surface, palette, shape, view, translucent);
     DrawObjectMarkers(*static_cast<const ObjectArray*>(ENGINE_ADDRESS(InfantryArrayAddress)),
-                      ObjectKind::Infantry, tactical, surface, nullptr, nullptr, view, translucent);
-    if (translucent)
-    {
-        DrawObjectMarkers(*static_cast<const ObjectArray*>(ENGINE_ADDRESS(AircraftArrayAddress)),
-                          ObjectKind::Aircraft, tactical, surface, nullptr, nullptr, view, true);
-    }
+                      ObjectKind::Infantry, tactical, surface, palette, shape, view, translucent);
+    DrawObjectMarkers(*static_cast<const ObjectArray*>(ENGINE_ADDRESS(AircraftArrayAddress)),
+                      ObjectKind::Aircraft, tactical, surface, nullptr, nullptr, view, translucent);
 
     WorldPoint impacts[MaxImpactMarkers];
     const unsigned count = CollectImpactMarkers(impacts);
@@ -352,7 +358,8 @@ extern "C" __declspec(dllexport) DWORD __cdecl UnitMarks_Draw(const SyringeRegis
     if (!unit || !stack || !bounds) return 0;
     const bool speech = HasSpeechMarker(unit, ObjectKind::Vehicle);
     const Mark mark = RedMarker(unit, ObjectKind::Vehicle, speech);
-    if (mark == Mark::None || VisibilityAt(ObjectCoords(unit)) != TileVisibility::Revealed) return 0;
+    if (mark == Mark::None || NeedsRedOverlay(unit, ObjectKind::Vehicle, mark) ||
+        VisibilityAt(ObjectCoords(unit)) != TileVisibility::Revealed) return 0;
     Point2D location = *reinterpret_cast<const Point2D*>(stack + 0x30u);
     if (speech)
     {
@@ -380,7 +387,7 @@ extern "C" __declspec(dllexport) DWORD __cdecl UnitMarks_DrawExtras(const Syring
 
     const auto kind = building ? ObjectKind::Building : infantry ? ObjectKind::Infantry : ObjectKind::Aircraft;
     const Mark mark = RedMarker(obj, kind, HasSpeechMarker(obj, kind));
-    if (mark == Mark::None || (infantry && mark == Mark::Alert) || !HasVisibleSprite(obj) ||
+    if (mark == Mark::None || NeedsRedOverlay(obj, kind, mark) ||
         VisibilityAt(ObjectCoords(obj)) != TileVisibility::Revealed) return 0;
     DrawMark(mark, *static_cast<void**>(ENGINE_ADDRESS(0x887314u)),
              *reinterpret_cast<const Point2D* const*>(stack + 0x9Cu),

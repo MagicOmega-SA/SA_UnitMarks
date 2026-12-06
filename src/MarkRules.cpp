@@ -93,25 +93,32 @@ bool HasMarkedPassenger(const void* vehicle, bool includeHeroes)
     return false;
 }
 
-bool HasSpeechMark(const void* type, bool building)
+bool HasSpeechMark(const void* type, ObjectKind kind)
 {
     static const char* const vehicles[] = {
         "ARCH", "ARCH2", "ARCHW", "MGTK", "PHNT",
         "SUB", "SUB2", "DLPH", "SQD", "SLED", "NAUT",
-        "XPCV", "YMIN", "YMON",
+        "XPCV", "YMIN", "YMON", "SHADOW", "SHADOWF", "SHARK",
     };
     static const char* const buildings[] = {
         "NATRAP", "YAVNMM", "GACRYO", "FAFILD", "FACONF",
-        "YATXCH", "YACXST", "YAPPXT",
+        "YATXCH", "YACXST", "YAPPXT", "GACPIL", "CANMIN", "FASWPR",
     };
+    if (!type) return false;
     const char* id = Game::TypeId(type);
-    return building ? Matches(id, buildings) : Matches(id, vehicles);
+    switch (kind)
+    {
+    case ObjectKind::Vehicle: return Matches(id, vehicles);
+    case ObjectKind::Building: return Matches(id, buildings);
+    case ObjectKind::Infantry: return Game::IsInfantryType(type) && lstrcmpiA(id, "SYNC_N") == 0;
+    default: return false;
+    }
 }
 
 Mark VehicleMark(const void* unit, const void* displayedType, const void* actualType)
 {
     static const char* const heroCarriers[] = { "FV", "AMC", "TENGU" };
-    static const char* const alert[] = { "DRIL", "FDRON", "DTRUCK", "BGGY" };
+    static const char* const alert[] = { "DRIL", "FDRON", "DTRUCK", "BGGY", "DBOAT" };
     static const char* const danger[] = {
         "SCAV", "WORMQ", "AKULA", "BSUB", "MWF", "MAD", "MADAI", "CNTR", "BASIL", "ZEP",
     };
@@ -156,18 +163,16 @@ Mark BuildingMark(const void* building, const void* type)
     return Mark::None;
 }
 
-bool IsSpyInfantry(const void* type)
-{
-    if (!Game::IsInfantryType(type)) return false;
-    const auto* data = static_cast<const unsigned char*>(type);
-    // Both flags identify working agents. Infiltrate alone also matches decoys.
-    return data[0xEBEu] != 0 && data[0xEC4u] != 0;
-}
-
 Mark InfantryMark(const void* type)
 {
     if (!Game::IsInfantryType(type)) return Mark::None;
-    if (lstrcmpiA(Game::TypeId(type), CrazyIvanId) == 0 || IsInfantryHero(type))
+    const char* id = Game::TypeId(type);
+    const auto* data = static_cast<const unsigned char*>(type);
+    // The Hijacker steals vehicles rather than infiltrating buildings.
+    // Require both flags for spies so Clairvoyant decoys remain unmarked.
+    if (lstrcmpiA(id, "HIJACKER") == 0 || (data[0xEBEu] && data[0xEC4u]))
+        return Mark::Danger;
+    if (lstrcmpiA(id, CrazyIvanId) == 0 || IsInfantryHero(type))
         return Mark::Alert;
     return Mark::None;
 }
